@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fcast-rf-deployment
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fcast-rf
+  template:
+    metadata:
+      labels:
+        app: fcast-rf
+    spec:
+      containers:
+        - name: fcast-rf-container
+          image: fcast-rf-ids:v1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 15

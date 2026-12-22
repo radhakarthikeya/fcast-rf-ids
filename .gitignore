@@ -1,0 +1,7 @@
+venv/
+__pycache__/
+*.pyc
+*.tar
+*.env
+app/*.joblib
+screenshots/Screenshot*.png

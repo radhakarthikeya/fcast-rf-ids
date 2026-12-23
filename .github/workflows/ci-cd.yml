@@ -1,0 +1,119 @@
+name: FCAST-RF CI/CD (Build, Test, Scan, GHCR)
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-test-scan-push:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t fcast-rf-ids:ci .
+
+      - name: Run container and smoke tests
+        run: |
+          docker run -d --name fcast-test -p 8000:8000 fcast-rf-ids:ci
+
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/health > /dev/null; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "Container failed to start"
+            docker logs fcast-test
+            exit 1
+          fi
+
+          python3 - <<'EOF'
+          import json, urllib.request, urllib.error
+
+          with urllib.request.urlopen("http://127.0.0.1:8000/health") as r:
+              assert r.status == 200
+              health = json.loads(r.read().decode())
+              assert health.get("status") == "healthy", health
+              assert health.get("model") == "FCAST-RF", health
+              print("HEALTH OK:", health)
+
+          payload = {
+              "dst_port": 0,
+              "flow_duration": 0,
+              "total_fwd_packets": 0,
+              "total_bwd_packets": 0,
+              "flow_bytes_s": 0,
+              "flow_packets_s": 0,
+              "fwd_pkt_len_mean": 0,
+              "syn_flag_count": 0,
+              "ack_flag_count": 0,
+              "iat_mean": 0,
+          }
+          req = urllib.request.Request(
+              "http://127.0.0.1:8000/predict",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req) as r:
+              assert r.status == 200
+              pred = json.loads(r.read().decode())
+              for k in ("prediction", "is_attack", "confidence", "latency_ms", "top_reasons"):
+                  assert k in pred, f"Missing {k}"
+              assert len(pred["top_reasons"]) >= 1
+              print("PREDICT OK:", pred)
+
+          bad_req = urllib.request.Request(
+              "http://127.0.0.1:8000/predict",
+              data=json.dumps({"dst_port": "invalid"}).encode(),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              urllib.request.urlopen(bad_req)
+              raise AssertionError("Expected HTTP 422")
+          except urllib.error.HTTPError as e:
+              assert e.code == 422, f"Got {e.code}"
+              print("VALIDATION 422 OK")
+          EOF
+
+      - name: Cleanup test container
+        if: always()
+        run: docker rm -f fcast-test || true
+
+      - name: Scan Docker image with Trivy (DevSecOps)
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image \
+            --exit-code 0 \
+            --severity HIGH,CRITICAL \
+            fcast-rf-ids:ci
+
+      - name: Login to GitHub Container Registry (GHCR)
+        if: github.event_name == 'push'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Tag and push image to GHCR
+        if: github.event_name == 'push'
+        run: |
+          IMAGE="ghcr.io/${{ github.repository }}"
+          docker tag fcast-rf-ids:ci "${IMAGE}:latest"
+          docker tag fcast-rf-ids:ci "${IMAGE}:${{ github.sha }}"
+          docker push "${IMAGE}:latest"
+          docker push "${IMAGE}:${{ github.sha }}"

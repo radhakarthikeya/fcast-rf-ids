@@ -66,3 +66,55 @@ def predict_intrusion(flow: NetworkFlow):
         "latency_ms": latency_ms,
         "top_reasons": top_reasons,
     }
+
+
+# --- Prometheus Observability Metrics ---
+import time as _prom_time
+from fastapi.responses import Response as _PromResponse
+from prometheus_client import Counter, Gauge, Histogram, CONTENT_TYPE_LATEST, generate_latest
+
+HTTP_REQUESTS_TOTAL = Counter(
+    "fcast_http_requests_total",
+    "Total HTTP requests served by FCAST-RF API",
+    ["method", "endpoint", "status"],
+)
+REQUEST_LATENCY_SECONDS = Histogram(
+    "fcast_request_latency_seconds",
+    "HTTP request latency in seconds",
+    ["endpoint"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0),
+)
+IN_FLIGHT_REQUESTS = Gauge(
+    "fcast_in_flight_requests",
+    "Number of HTTP requests currently being processed",
+)
+_TRACKED_PATHS = {"/predict", "/health", "/docs", "/openapi.json"}
+
+
+@app.middleware("http")
+async def _prometheus_middleware(request, call_next):
+    path = request.url.path
+    if path == "/metrics":
+        return await call_next(request)
+    endpoint = path if path in _TRACKED_PATHS else "other"
+    start = _prom_time.perf_counter()
+    IN_FLIGHT_REQUESTS.inc()
+    status_code = "500"
+    try:
+        response = await call_next(request)
+        status_code = str(response.status_code)
+        return response
+    finally:
+        elapsed = _prom_time.perf_counter() - start
+        IN_FLIGHT_REQUESTS.dec()
+        HTTP_REQUESTS_TOTAL.labels(
+            method=request.method,
+            endpoint=endpoint,
+            status=status_code,
+        ).inc()
+        REQUEST_LATENCY_SECONDS.labels(endpoint=endpoint).observe(elapsed)
+
+
+@app.get("/metrics")
+def prometheus_metrics():
+    return _PromResponse(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
